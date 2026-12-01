@@ -1,10 +1,10 @@
 //! `rsou` FTS5 自定义 tokenizer(中文逐字索引,ASCII 字母数字连续成词)。
 //!
 //! 规则:
-//! - 非 ASCII 的字母数字字符(含全部 CJK 与中文标点之外的 Unicode 字符)
-//!   逐码点成词元;
+//! - 非 ASCII 的字母数字字符(包括汉字)逐码点成词元;
 //! - ASCII 字母数字连续段小写后成一个词元("A4" → "a4");
-//! - 空白、标点与其余符号是分隔符,不产生词元。
+//! - 空白不产生词元,允许短语匹配排版插入的空格、换行;
+//! - 标点及其余非空白字符逐码点成词元,避免短语跳过它们误命中。
 //!
 //! 上报给 FTS5 的每个词元都带着它在原文中的字节区间,因此 `highlight()`
 //! 的标记天然落在原文上,不需要任何坐标映射。
@@ -30,6 +30,7 @@ pub struct TokenSpan {
 /// 复用缓冲小写化后传出。词元区间始终指向原始字符串。
 fn for_each_token<E>(
     text: &str,
+    index_symbols: bool,
     mut f: impl FnMut(&[u8], Range<usize>) -> Result<(), E>,
 ) -> Result<(), E> {
     let bytes = text.as_bytes();
@@ -55,7 +56,7 @@ fn for_each_token<E>(
             } else {
                 f(token, start..end)?;
             }
-        } else if !ch.is_ascii() && ch.is_alphanumeric() {
+        } else if ch.is_alphanumeric() || (index_symbols && !ch.is_whitespace()) {
             let end = start + ch.len_utf8();
             f(&bytes[start..end], start..end)?;
         }
@@ -64,17 +65,17 @@ fn for_each_token<E>(
     Ok(())
 }
 
-/// 与索引共用分词核心,遇到首个词元即停止,不物化词元列表。
-pub(crate) fn has_tokens(text: &str) -> bool {
-    for_each_token(text, |_, _| Err(())).is_err()
+/// 普通查询词、宽松切词及词典条目仍要求含文字或数字,不把纯符号当作词。
+pub(crate) fn has_word_tokens(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
 }
 
-/// 不走 SQLite,直接返回 `rsou 0` 的词元序列(便于单测与调试)。
+/// 不走 SQLite,直接返回当前 `rsou 2` 的词元序列(便于单测与调试)。
 ///
 /// 词元区间始终指向原始字符串,而不是归一化后的副本。
 pub fn token_spans(text: &str) -> Vec<TokenSpan> {
     let mut spans = Vec::new();
-    for_each_token(text, |token, range| {
+    for_each_token(text, true, |token, range| {
         spans.push(TokenSpan {
             // 词元一定来自有效 UTF-8(原文字节切片或 ASCII 小写缓冲)。
             text: String::from_utf8(token.to_vec()).expect("词元应为有效 UTF-8"),
@@ -86,8 +87,10 @@ pub fn token_spans(text: &str) -> Vec<TokenSpan> {
     spans
 }
 
-/// 注册名 `rsou` 的 tokenizer。
-pub struct RsouTokenizer;
+/// 注册名 `rsou` 的 tokenizer,保留旧模式以便打开待迁移的表。
+pub struct RsouTokenizer {
+    index_symbols: bool,
+}
 
 impl Tokenizer for RsouTokenizer {
     type Global = ();
@@ -97,14 +100,17 @@ impl Tokenizer for RsouTokenizer {
     }
 
     fn new(_global: &Self::Global, args: Vec<String>) -> Result<Self, rusqlite::Error> {
-        // `0` 是当前模式(逐字索引,关闭拼音)。
-        // `1` 是预留参数位:将来做拼音搜索时表示「汉字词元 + COLOCATED 拼音词元」。
-        if args.iter().any(|arg| arg != "0" && arg != "1") {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "rsou tokenizer 只接受模式 0 或 1".to_owned(),
-            ));
-        }
-        Ok(Self)
+        let index_symbols = match args.as_slice() {
+            [] => false,
+            [mode] if matches!(mode.as_str(), "0" | "1") => false,
+            [mode] if mode == "2" => true,
+            _ => {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "rsou tokenizer 只接受模式 0、1 或 2".to_owned(),
+                ));
+            }
+        };
+        Ok(Self { index_symbols })
     }
 
     fn tokenize<TKF>(
@@ -118,7 +124,9 @@ impl Tokenizer for RsouTokenizer {
     {
         let text = std::str::from_utf8(text)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        for_each_token(text, |token, range| push_token(token, range, false))
+        for_each_token(text, self.index_symbols, |token, range| {
+            push_token(token, range, false)
+        })
     }
 }
 
@@ -145,8 +153,8 @@ mod tests {
         assert_eq!(
             values,
             [
-                "a4", "foo", "中", "文", "文", "档", "gb2024", "win7", "123", "abc", "a", "4", "a",
-                "4", "Ａ", "４"
+                "a4", "foo", "中", "文", "，", "文", "、", "档", "😀", "gb2024", "win7", "123",
+                "abc", "a", "-", "4", "a", "_", "4", "Ａ", "４"
             ]
         );
         for token in tokens {
@@ -159,7 +167,8 @@ mod tests {
     fn streaming_tokenize_matches_token_spans() {
         let text = "A4 foo中文,文、档 😀 Bar99";
         let mut streamed: Vec<(String, Range<usize>)> = Vec::new();
-        RsouTokenizer
+        RsouTokenizer::new(&(), vec!["2".into()])
+            .unwrap()
             .tokenize(
                 TokenizeReason::Document,
                 text.as_bytes(),
@@ -178,10 +187,8 @@ mod tests {
     }
 
     #[test]
-    fn registered_fts5_tokenizer_matches_and_highlights_original_text() {
+    fn registered_fts5_tokenizer_matches_literal_punctuation() {
         // 分词器与 FTS 表的接线:自定义 tokenizer 能建表、能 MATCH 出正确的行。
-        // 「高亮」现在由检索层在原文上定位字面量,不再用 FTS5 的 highlight(),
-        // 这里改成验证 tokenizer 本身报的词元区间落在原文上。
         let connection = store::open_in_memory().unwrap();
         connection
             .execute(
@@ -209,19 +216,21 @@ mod tests {
             .unwrap();
         assert_eq!(title, None);
 
-        // 逐字索引下标点不产生词元,「文、档」会被短语 "文档" 误配;搜索决策
-        // 单一化后这属于 tokenizer 的正式行为,检索层不再据此剔除结果,只是
-        // 展示层定位不到高亮(见 docs/search-single-decision.md「FTS 与 Locator 的语义差异」)。
-        let punctuated_count: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM documents_fts WHERE documents_fts MATCH ?1",
-                ["\"文档\""],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(punctuated_count, 1);
-        // 展示层在原文上定位字面量时标点不剔除,所以不会高亮;但文档仍然命中。
-        let text = "文、档";
-        assert!(crate::search::locate_literals(text, &["文档".to_owned()]).is_empty());
+        // 标点是短语的一部分,查询里指定的符号也不能被忽略或换成其他符号。
+        for (phrase, expected) in [
+            ("\"文档\"", 0),
+            ("\"文，档\"", 0),
+            ("\"文、档\"", 1),
+            ("\"、\"", 1),
+        ] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM documents_fts WHERE documents_fts MATCH ?1",
+                    [phrase],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, expected, "{phrase}");
+        }
     }
 }

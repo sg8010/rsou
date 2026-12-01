@@ -6,10 +6,9 @@
 //! - **`documents_fts MATCH` 是「文档是否命中」的唯一判定来源**:MATCH 返回、
 //!   并通过 SQL 结构化过滤的文档,即属于最终搜索结果。应用层不得再依据
 //!   高亮 / span / Hit / fragment 等展示数据二次否决结果;
-//! - 高亮不走 FTS5 的 `highlight()`:逐字索引下标点不产生词元,`文、档` 会被
-//!   短语 `"文档"` 命中,而 `locate_literals` 在原文上定位字面量时标点不剔除,
-//!   因此 `文、档` 不会高亮。这种差异只影响展示:命中但定位不到时文档仍然返回,
-//!   只是没有高亮,空白/换行的 `文 档` 则能正常高亮;
+//! - 索引保留标点与符号,短语 `"文档"` 不会跳过顿号命中 `文、档`。
+//!   高亮不走 FTS5 的 `highlight()`,而是在原文上定位字面量,
+//!   空格/换行隔开的 `文 档` 仍可匹配并高亮;
 //! - 展示分块由命中偏移 + `chunks` 边界切出,分块只影响「怎么展示」,
 //!   不影响「能不能搜到」。
 
@@ -1455,36 +1454,34 @@ mod tests {
     }
 
     #[test]
-    fn fts_hit_without_display_spans_is_kept() {
+    fn exact_search_does_not_skip_punctuation_or_symbols() {
         let mut conn = crate::store::open_in_memory().unwrap();
         save_doc(&mut conn, "/d/空格.txt", FileType::Text, "文 档");
         save_doc(&mut conn, "/d/换行.txt", FileType::Text, "文\n档");
         save_doc(&mut conn, "/d/顿号.txt", FileType::Text, "文、档");
+        save_doc(&mut conn, "/d/句号.txt", FileType::Text, "公文。档案");
+        save_doc(&mut conn, "/d/斜杠.txt", FileType::Text, "文/档");
+        save_doc(&mut conn, "/d/符号.txt", FileType::Text, "文🙂档");
         save_doc(&mut conn, "/d/连写.txt", FileType::Text, "文档");
-        let response = search(&conn, &request("文档")).unwrap();
-        let paths = hit_paths(&response);
-        // FTS MATCH 是唯一搜索判定来源:4 篇全部保留在最终结果里。
-        assert_eq!(response.total_documents, 4);
-        assert_eq!(paths.len(), 4, "{paths:?}");
-        // 「文、档」没有展示定位结果,但不得因此被剔除。
-        let punctuated = response
-            .documents
-            .iter()
-            .find(|d| d.document.path.contains("顿号"))
-            .expect("标点文档仍应返回");
-        assert!(punctuated.hits.is_empty());
-        assert!(punctuated.title_highlights.is_empty());
-        assert_eq!(response.total_hits, 3);
+        for run in [search, search_for_listing] {
+            let response = run(&conn, &request("文档")).unwrap();
+            let mut paths = hit_paths(&response);
+            paths.sort();
+            assert_eq!(paths, ["/d/换行.txt", "/d/空格.txt", "/d/连写.txt"]);
+            assert_eq!(response.total_documents, 3);
+            assert_eq!(response.total_groups, 3);
+            assert_eq!(response.total_hits, 3);
+        }
     }
 
     #[test]
-    fn partially_located_literals_keep_the_document() {
-        // 查询两个词,只有其中一个能在原文里定位到:文档必须保留,
-        // 不能因为展示高亮不完整而被过滤。
+    fn all_required_terms_must_match_without_skipping_punctuation() {
         let mut conn = crate::store::open_in_memory().unwrap();
         save_doc(&mut conn, "/d/部分.txt", FileType::Text, "合、同……发票");
+        save_doc(&mut conn, "/d/完整.txt", FileType::Text, "合同……发票");
         let response = search(&conn, &request("合同 发票")).unwrap();
-        assert_eq!(response.total_documents, 1, "FTS 命中必须保留");
+        assert_eq!(response.total_documents, 1);
+        assert_eq!(hit_paths(&response), ["/d/完整.txt"]);
         let doc = &response.documents[0];
         assert!(!doc.hits.is_empty(), "发票应被定位到");
         let located: Vec<&str> = doc
@@ -1496,7 +1493,7 @@ mod tests {
                     .map(|span| &hit.content[span.start..span.end])
             })
             .collect();
-        assert_eq!(located, ["发票"], "合同无法定位,不应阻止文档保留");
+        assert_eq!(located, ["合同", "发票"]);
     }
 
     #[test]

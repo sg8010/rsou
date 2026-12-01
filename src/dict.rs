@@ -212,14 +212,14 @@ fn jieba_lock() -> &'static RwLock<jieba_rs::Jieba> {
     JIEBA.get_or_init(|| RwLock::new(jieba_rs::Jieba::new()))
 }
 
-/// 用当前词典做 jieba 切词,只保留索引 tokenizer 能产生词元的片段。
+/// 用当前词典做 jieba 切词,跳过纯标点、符号和空白片段。
 #[cfg(feature = "jieba")]
 pub fn cut_loose(term: &str) -> Vec<String> {
     let jieba = jieba_lock().read().unwrap_or_else(PoisonError::into_inner);
     jieba
         .cut(term, false)
         .into_iter()
-        .filter(|token| crate::tokenize::has_tokens(token.word))
+        .filter(|token| crate::tokenize::has_word_tokens(token.word))
         .map(|token| token.word.to_owned())
         .collect()
 }
@@ -287,9 +287,9 @@ fn term_problem(term: &str) -> Option<String> {
         // `query::quote` 拒绝这两个字符,放行会让整条查询直接报错。
         return Some("词条不能包含 * 或 \"".to_owned());
     }
-    if tokenize::token_spans(term).is_empty() {
-        // 逐字索引对它不产生任何词元,FTS5 短语会退化成空条件。
-        return Some("不含任何可索引字符".to_owned());
+    if !tokenize::has_word_tokens(term) {
+        // 词典与普通查询词同样要求至少有一个文字或数字。
+        return Some("词条不包含可检索的文字或数字".to_owned());
     }
     None
 }

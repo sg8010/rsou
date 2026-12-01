@@ -604,7 +604,7 @@ fn compile_node(
             if text.contains(['*', '"']) {
                 return syntax("词语包含不支持的查询字符");
             }
-            if !crate::tokenize::has_tokens(text) {
+            if !crate::tokenize::has_word_tokens(text) {
                 return syntax("普通词不包含可检索的文字或数字");
             }
             let mut pieces = (term_cut.cut)(text);
@@ -879,7 +879,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            assert_eq!(actual, [1, 2, 3]);
+            assert_eq!(actual, [2]);
         }
     }
 

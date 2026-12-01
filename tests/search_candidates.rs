@@ -216,28 +216,41 @@ fn old_ranking(conn: &Connection) -> Vec<(i64, f64)> {
 }
 
 #[test]
-fn fts_hits_without_display_spans_are_kept() {
+fn exact_phrases_keep_punctuation_in_fields_and_exclusions() {
     let mut conn = rsou_lib::store::open_in_memory().unwrap();
-    save(&mut conn, "/d/false.txt", "说明", &["文、档"]);
-    let valid = save(&mut conn, "/d/valid.txt", "说明", &["文 档"]);
-    let response = search::search(&conn, &request()).unwrap();
-    // FTS MATCH 是唯一搜索判定来源:两篇都命中,都保留在最终结果里。
-    assert_eq!(response.total_documents, 2);
-    assert_eq!(response.documents.len(), 2);
-    let punctuated = response
-        .documents
-        .iter()
-        .find(|doc| doc.document.id != valid)
-        .expect("标点命中文档仍应返回");
-    assert!(punctuated.hits.is_empty(), "展示层无需定位到高亮");
-    assert_eq!(response.total_hits, 1, "只统计展示层真实定位到的片段");
+    let punctuated = save(&mut conn, "/punctuated.txt", "文、档", &["合同 A-4"]);
+    let valid = save(&mut conn, "/valid.txt", "文档", &["合同 A 4"]);
+    for (query, expected) in [
+        ("title:文档", valid),
+        ("title:\"文、档\"", punctuated),
+        ("合同 -title:文档", punctuated),
+        ("title:发票 OR content:\"a-4\"", punctuated),
+        ("content:\"A 4\"", valid),
+    ] {
+        let response = search::search(
+            &conn,
+            &SearchRequest {
+                query: query.into(),
+                ..SearchRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(response.total_documents, 1, "{query}");
+        assert_eq!(response.documents.len(), 1, "{query}");
+        let hit = &response.documents[0];
+        assert_eq!(hit.document.id, expected, "{query}");
+        assert!(
+            !hit.title_highlights.is_empty() || !hit.hits.is_empty(),
+            "{query}"
+        );
+    }
 }
 
 #[test]
 fn display_layer_never_drops_ranked_fts_hits() {
     let mut conn = rsou_lib::store::open_in_memory().unwrap();
     for index in 0..205 {
-        save(&mut conn, &format!("/d/{index}.txt"), "说明", &["文、档"]);
+        save(&mut conn, &format!("/d/{index}.txt"), "文档", &["无关"]);
     }
     let long_body = format!("{}文档", "无关内容 ".repeat(500));
     let valid = save(&mut conn, "/d/last.txt", "说明", &[&long_body]);
@@ -274,10 +287,15 @@ fn display_layer_never_drops_ranked_fts_hits() {
     )
     .unwrap();
     assert_eq!(response.total_documents, 206);
-    // 前 200 组都是没有展示 span 的 FTS 命中,必须全部保留;
+    // 前 200 组都是只命中标题、没有正文片段的结果,必须全部保留;
     // 不得读取后续命中补位。
     assert_eq!(response.documents.len(), 200);
-    assert!(response.documents.iter().all(|doc| doc.hits.is_empty()));
+    assert!(
+        response
+            .documents
+            .iter()
+            .all(|doc| doc.hits.is_empty() && !doc.title_highlights.is_empty())
+    );
     assert_eq!(response.total_hits, 0);
 }
 
@@ -529,23 +547,18 @@ fn invalid_hashes_are_not_merged_and_different_hashes_keep_separate_results() {
 }
 
 #[test]
-fn false_positive_copy_does_not_hide_a_valid_location() {
+fn punctuated_title_does_not_turn_copy_into_a_match() {
     let mut conn = rsou_lib::store::open_in_memory().unwrap();
     let false_id = save(&mut conn, "/false.txt", "文、档", &["无关"]);
-    let valid = save(&mut conn, "/valid.txt", "说明", &["文档正文"]);
+    let valid = save(&mut conn, "/valid.txt", "文档", &["无关"]);
     for id in [false_id, valid] {
         set_hash(&conn, id, &"c".repeat(64));
     }
     let response = search::search(&conn, &request()).unwrap();
     assert_eq!(response.total_groups, 1);
-    // 同一内容组内的两个文件位置都必须保留;代表位置按相关度取头部。
-    assert_eq!(response.documents.len(), 2);
-    assert_eq!(response.documents[0].document.id, false_id);
-    assert!(response.documents[0].hits.is_empty());
-    let real = response
-        .documents
-        .iter()
-        .find(|doc| doc.document.id == valid)
-        .expect("真正含字面量的位置也应保留");
-    assert!(!real.hits.is_empty());
+    assert_eq!(response.total_documents, 1);
+    assert_eq!(response.documents.len(), 1);
+    assert_eq!(response.documents[0].group_id, valid);
+    assert_eq!(response.documents[0].document.id, valid);
+    assert!(!response.documents[0].title_highlights.is_empty());
 }
